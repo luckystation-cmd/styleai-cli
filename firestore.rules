@@ -1,0 +1,126 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 1. Primitive Definitions
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Admin helper - currently no admins defined
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // 2. Collection Rules
+
+    match /users/{userId} {
+      function isValidUser(data) {
+        return data.keys().hasAll(['email', 'credits', 'updatedAt']) 
+          && data.keys().size() == 3
+          && data.email is string 
+          && data.email.size() > 0
+          && data.email.size() <= 256
+          && data.credits is int
+          && data.credits >= 0
+          && data.updatedAt == request.time;
+      }
+
+      allow get: if isOwner(userId) || isAdmin();
+      
+      // Allow user to initialize their own record with exactly 10 credits
+      allow create: if isValidId(userId) 
+        && isOwner(userId) 
+        && isValidUser(incoming())
+        && incoming().credits == 10
+        && incoming().email == request.auth.token.email;
+
+      // Update gates
+      allow update: if isOwner(userId)
+        && isValidUser(incoming())
+        && incoming().email == existing().email // Email is immutable
+        && (
+          // Action: Consume Credit
+          (incoming().credits == existing().credits - 1 && incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'updatedAt'])) ||
+          // Action: Recharge (Standard gift of 10)
+          (incoming().credits == existing().credits + 10 && incoming().diff(existing()).affectedKeys().hasOnly(['credits', 'updatedAt'])) ||
+          isAdmin()
+        )
+        // Terminal state lock: if we ever reach a 'frozen' state, block all (not implemented yet but pattern is here)
+        && (existing().get('status', 'active') != 'frozen' || isAdmin());
+    }
+
+    match /recharges/{rechargeId} {
+      function isValidRecharge(data) {
+        return data.keys().hasAll(['userId', 'email', 'amount', 'status', 'txId', 'createdAt'])
+          && data.keys().size() == 6
+          && data.userId == request.auth.uid
+          && data.email == request.auth.token.email
+          && data.amount is int
+          && data.amount > 0
+          && data.status == 'approved' // In this app, gift recharges are auto-approved for simplicity/demo
+          && data.txId is string
+          && data.txId.size() > 0
+          && data.txId.size() <= 512
+          && data.createdAt == request.time;
+      }
+
+      // Security: Never delegate query security to client.
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      
+      allow create: if isValidId(rechargeId) 
+        && isSignedIn() 
+        && isValidRecharge(incoming())
+        // Relational Sync: Ensure user exists before creating a recharge
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+        
+      // Recharges are immutable once created
+      allow update, delete: if isAdmin();
+    }
+
+    match /probes/{probeId} {
+      function isValidProbe(data) {
+        return data.keys().hasAll(['userId', 'url', 'siteName', 'timestamp'])
+          && data.userId == request.auth.uid
+          && data.url is string && data.url.size() <= 2048
+          && data.siteName is string && data.siteName.size() <= 256
+          && (!data.keys().contains('screenshotUrl') || (data.screenshotUrl is string && data.screenshotUrl.size() <= 1000000))
+          && data.timestamp == request.time;
+      }
+
+      allow list: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow get: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(probeId) && isSignedIn() && isValidProbe(incoming());
+      allow delete: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow update: if false; // History is read-only snapshots
+    }
+    
+    // Admin list setup - empty by default, but allows for expansion
+    match /admins/{adminId} {
+      allow read: if isSignedIn();
+      allow write: if false; // Only manageable via Google Cloud Console
+    }
+  }
+}
